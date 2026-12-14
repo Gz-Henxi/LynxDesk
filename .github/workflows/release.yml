@@ -37,7 +37,7 @@ jobs:
           $log = Get-Content -Raw -Encoding UTF8 CHANGELOG.md
           $m = [regex]::Match($log, "(?ms)^## \[$([regex]::Escape($ver))\][^\n]*\n(.*?)(?=^## \[|^\[)")
           $notes = if ($m.Success) { $m.Groups[1].Value.Trim() } else { "LynxDesk $ver" }
-          $notes += "`n`n---`n被控端没有 NVIDIA 显卡时，要自己放 OpenH264 的 DLL，见 README「下载」。`nIf the controlled PC has no NVIDIA GPU, add the OpenH264 DLL yourself – see Download in README.en.md."
+          $notes += "`n`n---`n被控端没有 NVIDIA 显卡时，要自己放 OpenH264 的 DLL，见 README.zh-CN.md「快速开始」。`nIf the controlled PC has no NVIDIA GPU, add the OpenH264 DLL yourself – see Quick start in README.md."
           Set-Content -Encoding UTF8 notes.md $notes
           $zip = Get-ChildItem dist\*.zip | Select-Object -First 1
           gh release create $tag $zip.FullName --title "LynxDesk $ver" --notes-file notes.md
