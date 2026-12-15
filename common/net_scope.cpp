@@ -88,3 +88,16 @@ std::vector<uint32_t> NeighborAddrs(const std::vector<LocalNet>& nets) {
 }
 
 }  // namespace rc::net
+
+namespace rc::net {
+
+std::vector<uint32_t> BroadcastTargets(uint32_t addr_be, int prefix) {
+  std::vector<uint32_t> v;
+  if (prefix < 8 || prefix > 30) return v;
+  const uint32_t host = ntohl(addr_be), mask = ~0u << (32 - prefix);
+  v.push_back(htonl(host | ~mask));
+  if (prefix < 24) v.push_back(htonl(host | 0xFFu));
+  return v;
+}
+
+}  // namespace rc::net

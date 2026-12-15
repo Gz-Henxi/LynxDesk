@@ -28,4 +28,8 @@ std::vector<uint32_t> SweepTargets(const std::vector<LocalNet>& nets, size_t cap
 // 系统邻居表里最近打过交道的地址（只取没有网关的网卡上的）。网段太大挨个问不过来时（Radmin 是 /8），靠它补
 std::vector<uint32_t> NeighborAddrs(const std::vector<LocalNet>& nets);
 
+// 按设备码在局域网里找对方时往哪些广播地址发（网络字节序）。除了本网卡网段的广播，掩码比 /24 大时再加上所在 /24 的广播：
+// 实机 12-15 一台掩码 /16、另一台 /24，按 /16 算出的广播地址 /24 那台不收，只好绕 Tailscale
+std::vector<uint32_t> BroadcastTargets(uint32_t addr_be, int prefix);
+
 }  // namespace rc::net

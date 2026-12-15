@@ -968,10 +968,13 @@ void FileService::SourceMain() {
         BY_HANDLE_FILE_INFORMATION bi{};
         GetFileInformationByHandle(f, &bi);
         const uint64_t size = (static_cast<uint64_t>(bi.nFileSizeHigh) << 32) | bi.nFileSizeLow;
-        if (size != item.size || Ft(bi.ftLastWriteTime) != item.mtime) {
+        if (size < item.size) {
           f_bad = true;
           f_err = wire::FileCode::Changed;
-          log::Conn("文件传输：「{}」复制之后被改过（大小 {} → {}）", U8(path), item.size, size);
+          log::Conn("文件传输：「{}」复制之后变小了（大小 {} → {}）", U8(path), item.size, size);
+        } else if (size != item.size || Ft(bi.ftLastWriteTime) != item.mtime) {
+          // 只是又写了一些（正在写的日志最常见）：照拖的那一刻的大小发前面那段，不算失败
+          log::Conn("文件传输：「{}」复制之后又写过（大小 {} → {}），按原来的大小发", U8(path), item.size, size);
         }
       }
     }
@@ -994,8 +997,10 @@ void FileService::SourceMain() {
           break;
         }
         if (!got) break;
+        got = static_cast<DWORD>(std::min<uint64_t>(got, item.size - total));  // 文件后来又写长了：只算原来那段
         crypto_blake2b_update(&c, big.data(), got);
         total += got;
+        if (total >= item.size) break;
       }
       uint8_t h[32];
       crypto_blake2b_final(&c, h);
@@ -1063,7 +1068,7 @@ void FileService::DownloadMain(std::shared_ptr<FileList> l, std::wstring folder)
   };
   std::vector<uint8_t> buf(256 * 1024);
   wire::FileFail fail = wire::FileFail::None;
-  uint32_t files_done = 0;
+  uint32_t files_done = 0, skipped = 0;
   for (uint32_t i = 0; i < l->items.size() && fail == wire::FileFail::None && !quit_; ++i) {
     const FileItem& it = l->items[i];
     const std::wstring full = target(it.name);
@@ -1100,6 +1105,16 @@ void FileService::DownloadMain(std::shared_ptr<FileList> l, std::wstring folder)
     }
     CloseHandle(out);
     rd.reset();
+    // 单个文件读不了、传的时候被改了、校验不一致：跳过它，接着收别的。实机 12-15：拖一个 225 个文件的文件夹，
+    // 里面有正在写的日志，三次都在第 52、103 个文件「源文件复制后被改过」整批失败
+    if (fail == wire::FileFail::Changed || fail == wire::FileFail::ReadError || fail == wire::FileFail::HashMismatch) {
+      log::Conn("文件传输：清单 #{} 跳过「{}」：{}", l->id, U8(it.name), FailName(fail));
+      DeleteFileW(part.c_str());
+      ++skipped;
+      fail = wire::FileFail::None;
+      NoteFileDone(l->id, i, true, wire::FileFail::None);
+      continue;
+    }
     if (fail != wire::FileFail::None || !MoveFileExW(part.c_str(), full.c_str(), 0)) {
       if (fail == wire::FileFail::None) fail = wire::FileFail::WriteError;
       DeleteFileW(part.c_str());
@@ -1108,6 +1123,7 @@ void FileService::DownloadMain(std::shared_ptr<FileList> l, std::wstring folder)
     ++files_done;
     NoteFileDone(l->id, i, true, wire::FileFail::None);
   }
+  if (skipped) log::Conn("文件传输：清单 #{} 有 {} 个文件没收（见上面「跳过」），其余照常收好", l->id, skipped);
   if (fail != wire::FileFail::None) {
     log::Conn("文件传输：清单 #{} 收到第 {} 个文件时失败：{}", l->id, files_done + 1, FailName(fail));
     NoteFileDone(l->id, 0, false, fail);

@@ -780,8 +780,7 @@ std::vector<uint32_t> BroadcastAddrs() {
       const auto* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
       const uint8_t* b = reinterpret_cast<const uint8_t*>(&sin->sin_addr);
       if ((b[0] == 169 && b[1] == 254) || u->OnLinkPrefixLength < 8 || u->OnLinkPrefixLength > 30) continue;
-      const uint32_t host = ntohl(sin->sin_addr.s_addr), mask = ~0u << (32 - u->OnLinkPrefixLength);
-      v.push_back(htonl(host | ~mask));
+      for (uint32_t bc : rc::net::BroadcastTargets(sin->sin_addr.s_addr, u->OnLinkPrefixLength)) v.push_back(bc);
     }
   }
   return v;

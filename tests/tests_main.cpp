@@ -417,6 +417,12 @@ static void TestSecure() {
     tail[0] = {ip(100, 101, 1, 2), 32, false, L"Tailscale"};
     CHECK(net::SweepTargets(tail, 2048).empty());
     CHECK(!net::LocalNets().empty());  // 本机至少有一块网卡
+    // 控制端掩码 /16、被控端 /24（实机 12-15）：除了 192.168.255.255 也要发 192.168.1.255
+    const auto bc16 = net::BroadcastTargets(ip(192, 168, 1, 43), 16);
+    CHECK(bc16.size() == 2 && bc16[0] == ip(192, 168, 255, 255) && bc16[1] == ip(192, 168, 1, 255));
+    const auto bc24 = net::BroadcastTargets(ip(192, 168, 1, 11), 24);
+    CHECK(bc24.size() == 1 && bc24[0] == ip(192, 168, 1, 255));
+    CHECK(net::BroadcastTargets(ip(100, 101, 1, 2), 32).empty());
   }
   // 6) 速度：加密 + 解密 1200 字节的包
   sec::Channel s2(kc.c2h, kc.h2c), r2(kh.h2c, kh.c2h);
@@ -692,8 +698,11 @@ static void TestFileServiceLoopback() {
   };
   std::atomic<int> result{-1};
   std::atomic<int> why{0};
+  std::atomic<uint64_t> got_bytes{0};
+  std::atomic<uint32_t> got_files{0};
   a.on_peer_result = [&](uint32_t, bool ok, wire::FileFail w, uint64_t bytes, uint32_t files) {
-    CHECK(!ok || (bytes == big.size() + small.size() && files == 3));
+    got_bytes = bytes;
+    got_files = files;
     why = static_cast<int>(w);
     result = ok ? 1 : 0;
   };
@@ -703,6 +712,7 @@ static void TestFileServiceLoopback() {
   for (int i = 0; i < 600 && result < 0; ++i) Sleep(50);
   const double sec = (NowUs() - t0) / 1e6;
   CHECK(result == 1);
+  CHECK(got_bytes == big.size() + small.size() && got_files == 3);
   CHECK(read(dst + L"\\相册 (2)\\大.bin") == big);
   CHECK(read(dst + L"\\相册 (2)\\一块.bin") == small);
   CHECK(read(dst + L"\\空.txt").empty());
@@ -711,13 +721,31 @@ static void TestFileServiceLoopback() {
   const auto c = b.counters();
   std::printf("    拖放 3 MB（丢包 5%%）：%.1f 秒，重要 %llu 块\n", sec, static_cast<unsigned long long>(c.resent_chunks));
 
-  // 源文件在发清单之后被改了：收方要报失败（Changed），不能留下半截文件
-  write(src + L"\\变.bin", MakeFrame(200'000, 6));
+  // 源文件在发清单之后又写长了（正在写的日志）：照拖的那一刻发前面那段，不算失败
+  const auto log0 = MakeFrame(200'000, 6);
+  write(src + L"\\长.log", log0);
   result = -1;
-  CHECK(a.Offer({src + L"\\变.bin"}, wire::FilePurpose::Drop, 1234, 4321, &err) != 0);
-  write(src + L"\\变.bin", MakeFrame(200'001, 7));
+  CHECK(a.Offer({src + L"\\长.log"}, wire::FilePurpose::Drop, 1234, 4321, &err) != 0);
+  {
+    auto grown = log0;
+    const auto more = MakeFrame(5000, 7);
+    grown.insert(grown.end(), more.begin(), more.end());
+    write(src + L"\\长.log", grown);
+  }
   for (int i = 0; i < 400 && result < 0; ++i) Sleep(50);
-  CHECK(result == 0 && why == static_cast<int>(wire::FileFail::Changed));
+  CHECK(result == 1);
+  CHECK(read(dst + L"\\长.log") == log0);
+
+  // 一批里有个文件发清单后变小了：跳过它（不留半截），别的照收，整批不算失败
+  const auto keep = MakeFrame(50'000, 9);
+  write(src + L"\\变.bin", MakeFrame(200'000, 6));
+  write(src + L"\\好.bin", keep);
+  result = -1;
+  CHECK(a.Offer({src + L"\\变.bin", src + L"\\好.bin"}, wire::FilePurpose::Drop, 1234, 4321, &err) != 0);
+  write(src + L"\\变.bin", MakeFrame(100, 7));
+  for (int i = 0; i < 400 && result < 0; ++i) Sleep(50);
+  CHECK(result == 1);
+  CHECK(read(dst + L"\\好.bin") == keep);
   CHECK(GetFileAttributesW((dst + L"\\变.bin").c_str()) == INVALID_FILE_ATTRIBUTES);
   CHECK(GetFileAttributesW((dst + L"\\变.bin.lynxdesk-part").c_str()) == INVALID_FILE_ATTRIBUTES);
 
