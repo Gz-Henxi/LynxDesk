@@ -77,6 +77,7 @@ struct Options {
 };
 
 bool g_is_child = false;  // 分屏子进程（--child）：只串流自己那块，不处理「+」
+bool g_virtual_child = false;  // 「+」加的虚拟屏那一路：控制端关掉标签（发 Bye）就退出
 
 void PrintHelp() {
   std::printf(
@@ -121,6 +122,7 @@ bool ParseArgs(int argc, wchar_t** argv, Options* o) {
     else if (a == L"--list") o->list = true;
     else if (a == L"--no-clipboard") o->clipboard = false;
     else if (a == L"--child") g_is_child = true;
+    else if (a == L"--virtual-child") g_virtual_child = true;
     else if (a == L"--display-name") o->display_name = next();
     else if (a == L"--virtual") {
       o->virtual_modes = ParseVirtualModes(next());
@@ -319,6 +321,8 @@ std::wstring PanelFilesLine(const FileService::Progress& p, float* frac) {
 }
 
 void RemoveAddedScreens();
+void RestorePhysicalLater(std::vector<std::wstring> phys_before);
+void ReapClosedVirtualScreens();
 
 // 断开当前控制端（调用方拿着 g.mu）
 void DropPeerLocked() {
@@ -739,7 +743,7 @@ std::unique_ptr<ClipboardSync> g_clip;  // 只有主进程有
 // 每块屏一个被控端进程，端口 = 第 1 块屏端口 + k。子进程挂在「关闭即全部结束」的作业对象上：关掉主进程，所有屏幕一起停
 HANDLE g_job = nullptr;
 
-HANDLE SpawnStreamChild(const DisplayInfo& d, int k) {
+HANDLE SpawnStreamChild(const DisplayInfo& d, int k, bool virt = false) {
   const int display = d.index;
   if (!g_job) {
     g_job = CreateJobObjectW(nullptr, nullptr);
@@ -754,6 +758,7 @@ HANDLE SpawnStreamChild(const DisplayInfo& d, int k) {
       L"\"{}\" --child --display {} --display-name \"{}\" --port {} --bitrate {} --pace {} --encoder {} --no-clipboard", self,
       display, d.device_name, opt.port + k, opt.bitrate_kbps, opt.pace_mbps, std::wstring(opt.encoder.begin(), opt.encoder.end()));
   if (opt.fps) cmd += std::format(L" --fps {}", opt.fps);
+  if (virt) cmd += L" --virtual-child";  // 控制端关掉这块的标签就退出，主进程随之拔掉虚拟屏
   STARTUPINFOW si{sizeof(si)};
   PROCESS_INFORMATION pi{};
   if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr,
@@ -826,7 +831,7 @@ void RefreshStreams(bool force) {
       changed = true;
     }
     // 子进程没了（崩溃、被结束）而显示器还在：5 秒后重新拉起
-    if (s.k > 0 && present && s.proc && WaitForSingleObject(s.proc, 0) == WAIT_OBJECT_0 && now - s.spawned_us > 5'000'000) {
+    if (s.k > 0 && present && s.proc && !s.virt && WaitForSingleObject(s.proc, 0) == WAIT_OBJECT_0 && now - s.spawned_us > 5'000'000) {
       DWORD code = 0;
       GetExitCodeProcess(s.proc, &code);
       CloseHandle(s.proc);
@@ -848,6 +853,7 @@ void RefreshStreams(bool force) {
       s.k = k;
       s.device = d.device_name;
       s.rect = d.desktop_rect;
+      s.virt = d.adapter_name.find(L"Parsec") != std::wstring::npos;  // 别的进程留下的虚拟屏：标成虚拟，控制端不自动开
       s.proc = SpawnStreamChild(d, k);
       s.spawned_us = now;
       g_slots.push_back(s);
@@ -886,6 +892,7 @@ void ScreenWatchLoop() {
   while (!g.quit) {
     Sleep(2000);
     RefreshStreams(false);
+    ReapClosedVirtualScreens();
   }
 }
 
@@ -965,7 +972,7 @@ void AddScreenWorker(wire::AddScreenMsg m) {
       auto it = std::find_if(displays.begin(), displays.end(), [&](const DisplayInfo& d) { return d.device_name == names[0]; });
       std::lock_guard lk(g_slots_mu);
       const int k = FreeSlotIndexLocked();
-      if (it != displays.end() && k > 0 && (as.proc = SpawnStreamChild(*it, k))) {
+      if (it != displays.end() && k > 0 && (as.proc = SpawnStreamChild(*it, k, true))) {
         r.status = wire::AddScreenStatus::Ok;
         r.index = static_cast<uint8_t>(k);
         StreamSlot s;
@@ -1065,6 +1072,48 @@ void RemoveAddedScreens() {
   }
   log::Info("控制端断开：这次连接里加的 {} 块虚拟屏已拔掉", v.size());
   // 等 Windows 重排完，再看原来的实体屏是不是都还在；少了就按「扩展」重新铺开（用系统记住的扩展排布）
+  RestorePhysicalLater(phys_before);
+}
+
+// 控制端关掉了「+」加的虚拟屏的标签（那一路子进程收到 Bye 就退出）：马上拔掉这块虚拟屏。
+// 以前只在整个连接断开时才拔，关掉标签后虚拟屏还在，放在上面的窗口就跑到一块看不见的屏上去了（实机 12-15）。
+// 拔掉后 Windows 会把上面的窗口挪回剩下的屏
+void ReapClosedVirtualScreens() {
+  std::vector<AddedScreen> gone;
+  {
+    std::lock_guard lk(g_add.mu);
+    for (auto it = g_add.added.begin(); it != g_add.added.end();) {
+      if (it->proc && WaitForSingleObject(it->proc, 0) == WAIT_OBJECT_0) {
+        gone.push_back(*it);
+        it = g_add.added.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  if (gone.empty()) return;
+  std::vector<std::wstring> keep;
+  {
+    std::lock_guard sl(g_slots_mu);
+    auto is_gone = [&](const StreamSlot& s) {
+      return std::any_of(gone.begin(), gone.end(), [&](const AddedScreen& a) { return a.proc == s.proc; });
+    };
+    for (const auto& d : EnumerateDisplays())
+      if (std::none_of(g_slots.begin(), g_slots.end(), [&](const StreamSlot& s) { return s.device == d.device_name && is_gone(s); }))
+        keep.push_back(d.device_name);
+    g_slots.erase(std::remove_if(g_slots.begin(), g_slots.end(), is_gone), g_slots.end());
+    UpdateStreamCountLocked();
+    ++g_slots_ver;
+  }
+  for (auto& a : gone) {
+    if (a.vdd_idx >= 0) Vdd().Remove(a.vdd_idx);
+    CloseHandle(a.proc);
+  }
+  log::Info("控制端关掉了 {} 块虚拟屏的标签，已拔掉（上面的窗口由 Windows 挪回其它屏）", gone.size());
+  RestorePhysicalLater(keep);
+}
+
+void RestorePhysicalLater(std::vector<std::wstring> phys_before) {
   std::thread([phys_before] {
     for (int i = 0; i < 2; ++i) {
       Sleep(1500);
@@ -1688,6 +1737,10 @@ void RecvLoop(UdpSocket* sock, VideoSender* sender, SendInputInjector* injector)
         DropPeerLocked();
         if (g_clip) g_clip->SetActive(false);
         injector->ReleaseAll();
+        if (g_virtual_child) {  // 控制端关掉了这块虚拟屏的标签：退出，主进程看到后拔掉这块虚拟屏
+          log::Info("控制端关掉了这块虚拟屏的标签，退出");
+          g.quit = true;
+        }
         break;
       }
       default:
@@ -1920,7 +1973,7 @@ int wmain(int argc, wchar_t** argv) {
       s.k = static_cast<int>(k);
       s.device = d.device_name;
       s.rect = d.desktop_rect;
-      s.virt = !opt.virtual_modes.empty() && d.adapter_name.find(L"Parsec") != std::wstring::npos;
+      s.virt = d.adapter_name.find(L"Parsec") != std::wstring::npos;
       s.spawned_us = NowUs();
       if (k > 0) s.proc = SpawnStreamChild(d, static_cast<int>(k));
       g_slots.push_back(s);

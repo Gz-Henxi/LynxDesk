@@ -4,6 +4,12 @@
 
 ## [未发布]
 
+## [1.0.4] - 2026-12-15
+
+### 修复
+- 多屏：关掉「+」加的虚拟屏的标签时，被控电脑上的那块虚拟屏现在会马上拔掉，放在上面的窗口由 Windows 挪回原来的屏。以前要整个断开才拔，关掉标签后窗口留在一块看不见的屏上。
+- 多屏：别的程序留下的虚拟屏标成「虚拟」，连上时不再当成实体屏自动打开一堆标签。
+
 ## [1.0.3] - 2026-12-15
 
 ### 修复
@@ -53,6 +59,7 @@
 - 自定义快捷键。
 - CPace 密码握手 + 逐包加密，输错锁定；可选只接受局域网（`only_local=1`）。
 
-[未发布]: https://github.com/Gz-Henxi/LynxDesk/compare/v1.0.3...HEAD
+[未发布]: https://github.com/Gz-Henxi/LynxDesk/compare/v1.0.4...HEAD
+[1.0.4]: https://github.com/Gz-Henxi/LynxDesk/releases/tag/v1.0.4
 [1.0.3]: https://github.com/Gz-Henxi/LynxDesk/releases/tag/v1.0.3
 [1.0.2]: https://github.com/Gz-Henxi/LynxDesk/releases/tag/v1.0.2

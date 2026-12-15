@@ -6,7 +6,7 @@
 #include <cstdint>
 
 namespace rc {
-inline constexpr wchar_t kVersionText[] = L"1.0.3";
-inline constexpr char kVersionTextA[] = "1.0.3";
-inline constexpr uint32_t kInternalBuild = 56;
+inline constexpr wchar_t kVersionText[] = L"1.0.4";
+inline constexpr char kVersionTextA[] = "1.0.4";
+inline constexpr uint32_t kInternalBuild = 57;
 }  // namespace rc
