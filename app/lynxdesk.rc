@@ -6,8 +6,8 @@
 1 ICON "lynxdesk.ico"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,0,4,57
-PRODUCTVERSION 1,0,4,57
+FILEVERSION 1,0,5,58
+PRODUCTVERSION 1,0,5,58
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -17,8 +17,8 @@ BEGIN
     BEGIN
       VALUE "ProductName", "LynxDesk"
       VALUE "FileDescription", "LynxDesk 远程桌面"
-      VALUE "FileVersion", "1.0.4"
-      VALUE "ProductVersion", "1.0.4"
+      VALUE "FileVersion", "1.0.5"
+      VALUE "ProductVersion", "1.0.5"
     END
   END
   BLOCK "VarFileInfo"

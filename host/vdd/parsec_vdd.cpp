@@ -20,6 +20,8 @@ constexpr DWORD kIoctlUpdate = 0x0022a00c;
 constexpr DWORD kIoctlVersion = 0x0022e010;
 constexpr wchar_t kAdapterString[] = L"Parsec Virtual Display Adapter";
 
+}  // namespace
+
 // 当前属于 Parsec 虚拟显示器的 GDI 设备名集合（只算已接入桌面的）
 std::set<std::wstring> VirtualDisplayNames() {
   std::set<std::wstring> names;
@@ -30,8 +32,6 @@ std::set<std::wstring> VirtualDisplayNames() {
   }
   return names;
 }
-
-}  // namespace
 
 std::vector<VirtualMode> ParseVirtualModes(const std::wstring& spec) {
   std::vector<VirtualMode> out;

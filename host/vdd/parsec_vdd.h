@@ -7,11 +7,15 @@
 
 #include <atomic>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace rc::host {
+
+// 现在接在桌面上的 Parsec 虚拟屏的设备名（\\.\DISPLAYn）。DXGI 报的适配器是渲染它的真显卡，认不出虚拟屏，要用这个
+std::set<std::wstring> VirtualDisplayNames();
 
 struct VirtualMode {
   int width = 0, height = 0, hz = 60;

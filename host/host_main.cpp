@@ -322,6 +322,8 @@ std::wstring PanelFilesLine(const FileService::Progress& p, float* frac) {
 
 void RemoveAddedScreens();
 void RestorePhysicalLater(std::vector<std::wstring> phys_before);
+bool IsVirtualScreen(const std::wstring& device);
+void WakeInactiveMonitors(const char* when);
 void ReapClosedVirtualScreens();
 
 // 断开当前控制端（调用方拿着 g.mu）
@@ -845,6 +847,8 @@ void RefreshStreams(bool force) {
   if (!AddScreenBusy()) {
     for (const auto& d : displays) {
       if (std::any_of(g_slots.begin(), g_slots.end(), [&](const StreamSlot& s) { return s.device == d.device_name; })) continue;
+      // 虚拟屏只由「+」开路。实机 12-15：刚拔掉的虚拟屏系统还没撤下，被这里当成新屏又开了一路
+      if (IsVirtualScreen(d.device_name)) continue;
       const int k = FreeSlotIndexLocked();
       if (k < 0) break;
       log::Info("屏幕表：发现新显示器 {}（{}）[{},{} - {},{}]，开第 {} 路", d.index, log::Narrow(d.device_name),
@@ -853,7 +857,6 @@ void RefreshStreams(bool force) {
       s.k = k;
       s.device = d.device_name;
       s.rect = d.desktop_rect;
-      s.virt = d.adapter_name.find(L"Parsec") != std::wstring::npos;  // 别的进程留下的虚拟屏：标成虚拟，控制端不自动开
       s.proc = SpawnStreamChild(d, k);
       s.spawned_us = now;
       g_slots.push_back(s);
@@ -1113,6 +1116,53 @@ void ReapClosedVirtualScreens() {
   RestorePhysicalLater(keep);
 }
 
+// 是不是 Parsec 虚拟屏。不能看 DXGI 的适配器名：实机日志里虚拟屏报的是渲染它的 NVIDIA 显卡，1.0.4 就是因此把虚拟屏当成了实体屏
+bool IsVirtualScreen(const std::wstring& device) { return VirtualDisplayNames().count(device) > 0; }
+
+// 接着但没开的实体显示器（不算 Parsec 虚拟屏）有几块。实机（12-15 多次）：开机 / 服务重启后 Windows 只开了一块屏，
+// 另一块要等加了虚拟屏、系统重排时才亮；控制端连上只看到一块，点「+」想找回第二块，结果加了一堆虚拟屏
+int InactivePhysicalMonitors() {
+  UINT32 np = 0, nm = 0;
+  if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &np, &nm) != ERROR_SUCCESS) return 0;
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
+  if (QueryDisplayConfig(QDC_ALL_PATHS, &np, paths.data(), &nm, modes.data(), nullptr) != ERROR_SUCCESS) return 0;
+  paths.resize(np);
+  auto same = [](const DISPLAYCONFIG_PATH_TARGET_INFO& a, const DISPLAYCONFIG_PATH_TARGET_INFO& b) {
+    return a.adapterId.LowPart == b.adapterId.LowPart && a.adapterId.HighPart == b.adapterId.HighPart && a.id == b.id;
+  };
+  std::vector<DISPLAYCONFIG_PATH_TARGET_INFO> seen;
+  int inactive = 0;
+  for (const auto& p : paths) {
+    if (!p.targetInfo.targetAvailable) continue;
+    if (std::any_of(seen.begin(), seen.end(), [&](const auto& t) { return same(t, p.targetInfo); })) continue;
+    seen.push_back(p.targetInfo);
+    const bool active = std::any_of(paths.begin(), paths.end(), [&](const DISPLAYCONFIG_PATH_INFO& q) {
+      return (q.flags & DISPLAYCONFIG_PATH_ACTIVE) && same(q.targetInfo, p.targetInfo);
+    });
+    if (active) continue;
+    DISPLAYCONFIG_TARGET_DEVICE_NAME tn{};
+    tn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    tn.header.size = sizeof(tn);
+    tn.header.adapterId = p.targetInfo.adapterId;
+    tn.header.id = p.targetInfo.id;
+    if (DisplayConfigGetDeviceInfo(&tn.header) != ERROR_SUCCESS) continue;
+    const std::wstring name = tn.monitorFriendlyDeviceName;
+    if (name.empty() || name.find(L"Parsec") != std::wstring::npos) continue;  // 没接显示器的口、虚拟屏都不算
+    log::Info("显示器「{}」接着但没开", log::Narrow(name));
+    ++inactive;
+  }
+  return inactive;
+}
+
+// 有接着没开的实体屏就按「扩展」全部打开（用系统记住的扩展排布）。启动时、每次有控制端连上时调用
+void WakeInactiveMonitors(const char* when) {
+  if (g_is_child) return;
+  if (InactivePhysicalMonitors() == 0) return;
+  const LONG r = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+  log::Info("{}：有显示器接着没开，按「扩展」重新打开：{}", when, r == ERROR_SUCCESS ? std::string("成功") : std::format("失败 {}", r));
+}
+
 void RestorePhysicalLater(std::vector<std::wstring> phys_before) {
   std::thread([phys_before] {
     for (int i = 0; i < 2; ++i) {
@@ -1129,7 +1179,7 @@ void RestorePhysicalLater(std::vector<std::wstring> phys_before) {
       }
       const LONG r = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
       log::Info("拔掉虚拟屏后显示器 {} 被系统关掉了，重新扩展桌面：{}", log::Narrow(missing),
-                r == ERROR_SUCCESS ? "成功" : std::format("失败 {}", r));
+                r == ERROR_SUCCESS ? std::string("成功") : std::format("失败 {}", r));
     }
   }).detach();
 }
@@ -1591,6 +1641,7 @@ void RecvLoop(UdpSocket* sock, VideoSender* sender, SendInputInjector* injector)
         continue;
       }
       log::Conn("控制端连接: {}（连接密码正确，已加密）", from.ToString());
+      if (!g_is_child) std::thread([] { WakeInactiveMonitors("控制端连上"); }).detach();  // 打开后屏幕巡检 2 秒内认出它
       {
         const uint32_t c = g_ceiling_kbps.load();  // 每次新连接从起步码率（撞过天花板就取天花板）开始探
         g.target_kbps = std::min({opt.start_bitrate_kbps, opt.bitrate_kbps, c ? c : opt.bitrate_kbps});
@@ -1897,6 +1948,7 @@ int wmain(int argc, wchar_t** argv) {
                                         : "普通（VMware 虚拟机、任务管理器等高权限窗口点不了；要操作它们请以管理员身份运行）");
   }
 
+  if (!g_is_child) WakeInactiveMonitors("启动");
   auto displays = EnumerateDisplays();
   for (auto& d : displays) {
     log::Info("显示器 {}: {} [{},{} - {},{}] 适配器 {}", d.index, log::Narrow(d.device_name), d.desktop_rect.left,
@@ -1943,10 +1995,11 @@ int wmain(int argc, wchar_t** argv) {
     }
   }
   if (streams.empty()) {
-    if (opt.all_displays)
-      for (auto& d : displays) streams.push_back(d.index);
-    else
-      streams.push_back(opt.display);
+    if (opt.all_displays) {
+      for (auto& d : displays)
+        if (!IsVirtualScreen(d.device_name)) streams.push_back(d.index);  // 别处留下的虚拟屏不串流
+    }
+    if (streams.empty()) streams.push_back(opt.display);
   }
 
   // 子进程（--child）带了 --display-name：按名字找回自己那块（显示器增减后编号会变）
@@ -1973,7 +2026,7 @@ int wmain(int argc, wchar_t** argv) {
       s.k = static_cast<int>(k);
       s.device = d.device_name;
       s.rect = d.desktop_rect;
-      s.virt = d.adapter_name.find(L"Parsec") != std::wstring::npos;
+      s.virt = IsVirtualScreen(d.device_name);
       s.spawned_us = NowUs();
       if (k > 0) s.proc = SpawnStreamChild(d, static_cast<int>(k));
       g_slots.push_back(s);
