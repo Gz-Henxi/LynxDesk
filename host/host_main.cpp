@@ -358,6 +358,12 @@ std::atomic<uint32_t> g_ceiling_kbps{0};  // 0 = 还没撞过
 // 偶尔慢 20～30 ms）；高出 50 ms 以上 = 堵了，降到 60% 并记天花板；25～50 ms 降到 85% 且不再往上加
 constexpr uint32_t kQueueBadUs = 50'000, kQueueWarnUs = 25'000;
 
+// 实际发出去的视频字节（累计）。1.0.5 实机：桌面画面只发 2～5 Mbps，线路自己卡（往返 230 ms～2.5 秒，跟我们发多少无关），
+// 老逻辑每次都按「目标码率」的 85% 压天花板，半小时压到 1.4 Mbps，1080p 全是色块；涨回去 +10% / 20 秒要好几分钟。
+// 现在：实际发送不到目标一半时，排队不是我们造成的，只轻降一次、不压天花板；两次排队降档至少隔 2 秒；
+// 天花板干净 20 秒就上调 30%
+std::atomic<uint64_t> g_video_sent_bytes{0};
+
 void OnStats(const wire::StatsMsg& s, const wire::StatsDelayExt* d) {
   static int good_windows = 0;
   static uint64_t last_decrease_us = 0, last_bad_us = 0;
@@ -373,13 +379,23 @@ void OnStats(const wire::StatsMsg& s, const wire::StatsDelayExt* d) {
   uint32_t kbps = g.target_kbps.load();
   uint32_t nk = kbps;
   uint32_t ceil = g_ceiling_kbps.load();
+  // 最近约 2 秒实际发送码率
+  static uint64_t rate_t0 = now, rate_b0 = g_video_sent_bytes.load();
+  static uint32_t actual_kbps = 0;
+  if (now - rate_t0 >= 2'000'000) {
+    const uint64_t b = g_video_sent_bytes.load();
+    actual_kbps = static_cast<uint32_t>((b - rate_b0) * 8 * 1000 / (now - rate_t0));
+    rate_t0 = now;
+    rate_b0 = b;
+  }
   static int queue_windows = 0;
   queue_windows = queue_us >= kQueueWarnUs ? queue_windows + 1 : 0;
   if (queue_windows >= 2 && loss <= 0.02) {
     last_bad_us = now;
     good_windows = 0;
-    if (now - last_decrease_us >= 1'000'000) {
-      const bool bad = queue_us >= kQueueBadUs;
+    if (now - last_decrease_us >= 2'000'000) {
+      const bool ours = actual_kbps * 2 >= kbps;  // 发得够满，排队才可能是我们造成的
+      const bool bad = queue_us >= kQueueBadUs && ours;
       const uint32_t c = std::max(opt.min_bitrate_kbps, static_cast<uint32_t>(kbps * 0.85));
       if (bad && (!ceil || c < ceil)) {
         ceil = c;
@@ -388,8 +404,9 @@ void OnStats(const wire::StatsMsg& s, const wire::StatsDelayExt* d) {
       nk = std::max(opt.min_bitrate_kbps, static_cast<uint32_t>(kbps * (bad ? 0.6 : 0.85)));
       last_decrease_us = now;
       if (nk != kbps)
-        log::Media("线路排队 {} ms（往返 {} / 底数 {} ms）：码率 {} → {} kbps，天花板 {} kbps", queue_us / 1000,
-                   d->rtt_max_us / 1000, d->rtt_base_us / 1000, kbps, nk, g_ceiling_kbps.load());
+        log::Media("线路排队 {} ms（往返 {} / 底数 {} ms，实际发 {} kbps{}）：码率 {} → {} kbps，天花板 {} kbps", queue_us / 1000,
+                   d->rtt_max_us / 1000, d->rtt_base_us / 1000, actual_kbps, ours ? "" : "，不是我们堵的", kbps, nk,
+                   g_ceiling_kbps.load());
       g.target_kbps = nk;
       return;
     }
@@ -412,7 +429,7 @@ void OnStats(const wire::StatsMsg& s, const wire::StatsDelayExt* d) {
       if (kbps < limit) {
         nk = std::min(limit, static_cast<uint32_t>(kbps * 1.10) + 100);
       } else if (ceil && now - last_bad_us >= 20'000'000 && ceil < opt.bitrate_kbps) {
-        g_ceiling_kbps = std::min(opt.bitrate_kbps, static_cast<uint32_t>(ceil * 1.10) + 100);  // 干净 20 秒：试着再往上
+        g_ceiling_kbps = std::min(opt.bitrate_kbps, static_cast<uint32_t>(ceil * 1.30) + 100);  // 干净 20 秒：试着再往上
         last_bad_us = now;
       }
     }
@@ -648,6 +665,7 @@ void CaptureLoop(UdpSocket* sock, VideoSender* sender) {
     if (bits.empty()) continue;  // 编码器跳帧
     sender->SendFrame(bits.data(), bits.size(), is_key, last_ts, static_cast<uint16_t>(g.width.load()),
                       static_cast<uint16_t>(g.height.load()));
+    g_video_sent_bytes += bits.size();
     stat_frames++;
     stat_keys += is_key ? 1 : 0;
     stat_bytes += bits.size();

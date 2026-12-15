@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(lynxdesk VERSION 1.0.5 LANGUAGES C CXX)
+project(lynxdesk VERSION 1.0.6 LANGUAGES C CXX)
 
 # LynxDesk 构建入口：LynxDesk.exe（界面）、rc-host（被控端）、rc-client（控制端）、rc-tests（单元测试）
 set(CMAKE_CXX_STANDARD 20)
