@@ -93,7 +93,7 @@ LynxDesk 让你在自己的电脑上操作另一台 Windows 电脑。两台电�
 <details>
 <summary><b>想让被控电脑开机就能连，不用先登录？</b></summary>
 
-在被控那台打开「开机自动启动」，它会以系统服务方式运行，开机后停在登录界面也能连。详见[使用说明](docs/使用说明.md)。
+在被控那台打开「开机自动启动」，它会以系统服务方式运行，开机后停在登录界面也能连。用 Tailscale 跨网连接的话，还要在那台电脑的 Tailscale 托盘菜单里打开「Run unattended」，否则 Tailscale 要等有人登录才联网。详见[使用说明](docs/使用说明.md)。
 </details>
 
 <details>

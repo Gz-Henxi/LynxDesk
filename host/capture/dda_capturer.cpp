@@ -2,13 +2,15 @@
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
 
+#include <algorithm>
+
 #include "common/clock.h"
 #include "common/log.h"
 #include "host/capture/capturer.h"
 
 namespace rc::host {
 
-std::unique_ptr<Capturer> CreateGdiCapturer(int display_index);  // gdi_capturer.cpp
+std::unique_ptr<Capturer> CreateGdiCapturer(int display_index, const std::wstring& name);  // gdi_capturer.cpp
 
 namespace {
 
@@ -193,18 +195,32 @@ bool CreateD3DDevice(IDXGIAdapter1* adapter, ComPtr<ID3D11Device>* dev, ComPtr<I
   return true;
 }
 
-std::unique_ptr<Capturer> CreateCapturer(int display_index, bool force_gdi) {
+std::unique_ptr<Capturer> CreateCapturer(int display_index, bool force_gdi, const std::wstring& name) {
   auto outs = EnumOutputs();
   if (outs.empty()) {
     log::Warn("没有枚举到挂在桌面上的显示输出，改用 GDI");
-    return CreateGdiCapturer(-1);
+    return CreateGdiCapturer(-1, name);
+  }
+  if (!name.empty()) {
+    // 认准自己那块屏的名字。找不到（显示器休眠断开、正在拔插）就先不采，等它回来。
+    // 以前会退回第 0 块：两个标签都显示屏幕 1，之后画面一直有、也不会再重建（实机「屏幕 1、2 乱、复制」）
+    auto it = std::find_if(outs.begin(), outs.end(), [&](const OutputRef& r) { return r.info.device_name == name; });
+    if (it == outs.end()) {
+      static uint64_t last_log_us = 0;
+      if (NowUs() - last_log_us > 10'000'000) {
+        last_log_us = NowUs();
+        log::Warn("显示器 {} 现在不在，先不采，等它回来（不拿别的屏顶替）", log::Narrow(name));
+      }
+      return nullptr;
+    }
+    display_index = static_cast<int>(it - outs.begin());
   }
   if (display_index < 0 || display_index >= static_cast<int>(outs.size())) display_index = 0;
   if (!force_gdi) {
     auto c = std::make_unique<DdaCapturer>();
     if (c->Init(outs[display_index])) return c;
   }
-  return CreateGdiCapturer(display_index);
+  return CreateGdiCapturer(display_index, name);
 }
 
 bool StillCurrent(const Capturer& cap, int display_index) {

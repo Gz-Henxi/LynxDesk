@@ -4,6 +4,16 @@
 
 ## [未发布]
 
+## [1.0.3] - 2026-12-15
+
+### 修复
+- 多屏：某块显示器暂时不见（休眠断开、拔插、锁屏）时，它那一路以前会改去采屏幕 1，之后两个标签一直是同一块屏、编号也对不上。现在每一路只认自己那块屏的名字，找不到就先不出画面、等它回来；锁屏时也按名字采对应的屏。
+- 多屏：断开连接拔掉「+」加的虚拟屏后，Windows 有时把一块实体屏一起关掉（实机日志），现在发现少了就自动重新扩展桌面。
+- 被控端日志：网卡连上 / 断开时记一条（查「开机后组网工具几点才通」）。
+
+### 文档
+- 使用说明和 README 加上：用 Tailscale 跨网时，被控电脑要在 Tailscale 里打开「Run unattended」，否则开机停在锁屏时显示不在线。
+
 ## [1.0.2] - 2026-12-14
 
 ### 改名
@@ -43,5 +53,6 @@
 - 自定义快捷键。
 - CPace 密码握手 + 逐包加密，输错锁定；可选只接受局域网（`only_local=1`）。
 
-[未发布]: https://github.com/Gz-Henxi/LynxDesk/compare/v1.0.2...HEAD
+[未发布]: https://github.com/Gz-Henxi/LynxDesk/compare/v1.0.3...HEAD
+[1.0.3]: https://github.com/Gz-Henxi/LynxDesk/releases/tag/v1.0.3
 [1.0.2]: https://github.com/Gz-Henxi/LynxDesk/releases/tag/v1.0.2

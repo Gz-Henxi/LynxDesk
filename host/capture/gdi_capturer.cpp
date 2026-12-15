@@ -17,9 +17,18 @@ class GdiCapturer : public Capturer {
   }
   const char* Name() const override { return "GDI"; }
 
-  bool Init(int display_index) {
+  bool Init(int display_index, const std::wstring& name) {
     auto displays = EnumerateDisplays();
-    if (display_index >= 0 && display_index < static_cast<int>(displays.size())) {
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!name.empty() && displays.empty()) {
+      // 安全桌面（锁屏 / UAC）上 DXGI 枚举不到：按名字问系统这块屏在哪。
+      // 以前每一路都退回主屏，锁屏时所有标签都是同一块屏
+      if (!EnumDisplaySettingsExW(name.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0) || dm.dmPelsWidth == 0) return false;
+      display_.device_name = name;
+      display_.desktop_rect = {dm.dmPosition.x, dm.dmPosition.y, dm.dmPosition.x + static_cast<LONG>(dm.dmPelsWidth),
+                               dm.dmPosition.y + static_cast<LONG>(dm.dmPelsHeight)};
+    } else if (display_index >= 0 && display_index < static_cast<int>(displays.size())) {
       display_ = displays[display_index];
     } else {
       display_.desktop_rect = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
@@ -89,9 +98,9 @@ class GdiCapturer : public Capturer {
 
 }  // namespace
 
-std::unique_ptr<Capturer> CreateGdiCapturer(int display_index) {
+std::unique_ptr<Capturer> CreateGdiCapturer(int display_index, const std::wstring& name) {
   auto c = std::make_unique<GdiCapturer>();
-  if (!c->Init(display_index)) {
+  if (!c->Init(display_index, name)) {
     log::Error("GDI 采集初始化失败");
     return nullptr;
   }

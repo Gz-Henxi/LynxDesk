@@ -490,7 +490,7 @@ void CaptureLoop(UdpSocket* sock, VideoSender* sender) {
     if (cap && !opt.gdi && std::strcmp(cap->Name(), "GDI") == 0 && NowUs() - last_dda_retry_us >= 10'000'000) {
       // 实机：DDA 一次失效（0x80004005）后就一直停在 GDI，画质和帧率都差
       last_dda_retry_us = NowUs();
-      auto c = CreateCapturer(opt.display, false);
+      auto c = CreateCapturer(opt.display, false, opt.display_name);
       if (c && std::strcmp(c->Name(), "GDI") != 0) {
         log::Info("已从 GDI 兜底切回 {}", c->Name());
         cap = std::move(c);
@@ -533,7 +533,7 @@ void CaptureLoop(UdpSocket* sock, VideoSender* sender) {
     }
     if (!cap) {
       ResolveDisplayByName();
-      cap = CreateCapturer(opt.display, opt.gdi);
+      cap = CreateCapturer(opt.display, opt.gdi, opt.display_name);
       if (!cap) {
         Sleep(500);
         continue;
@@ -889,6 +889,30 @@ void ScreenWatchLoop() {
   }
 }
 
+// 网卡增减记进日志。实机（12-15）：开机停在锁屏时只有 Radmin VPN 一块网卡，Tailscale 要登录后才连上，
+// 控制端走 Tailscale 就显示不在线。以前只在启动时记一次，看不出组网工具几点才通
+void NetWatchLoop() {
+  auto key = [](const net::LocalNet& n) { return n.adapter + L"|" + std::to_wstring(n.addr_be); };
+  std::vector<std::wstring> was;
+  for (const auto& n : net::LocalNets()) was.push_back(key(n));
+  while (!g.quit) {
+    Sleep(5000);
+    const auto nets = net::LocalNets();
+    std::vector<std::wstring> now;
+    for (const auto& n : nets) {
+      now.push_back(key(n));
+      if (std::find(was.begin(), was.end(), now.back()) == was.end()) {
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(&n.addr_be);
+        log::Info("网卡连上了：「{}」{}.{}.{}.{}/{}", log::Narrow(n.adapter), b[0], b[1], b[2], b[3], n.prefix);
+      }
+    }
+    for (const auto& w : was)
+      if (std::find(now.begin(), now.end(), w) == now.end())
+        log::Info("网卡断开了：「{}」", log::Narrow(w.substr(0, w.find(L'|'))));
+    was.swap(now);
+  }
+}
+
 ParsecVdd& Vdd() {
   static ParsecVdd v;  // 活到进程结束，心跳一直发；进程退出后虚拟屏 1 秒内自动消失
   return v;
@@ -1010,6 +1034,19 @@ void RemoveAddedScreens() {
     g_add.have_reply = g_add.reply_pending = false;
   }
   if (v.empty()) return;
+  // 拔之前记下实体屏。实机（12-15 日志）：拔掉虚拟屏后 Windows 会把实体屏 DISPLAY1 一起关掉，
+  // 直到下次再加虚拟屏才回来；这期间屏幕 1 的标签显示成了屏幕 2（「屏幕 1、2 乱、复制」）
+  std::vector<std::wstring> phys_before;
+  {
+    std::lock_guard sl(g_slots_mu);
+    for (const auto& d : EnumerateDisplays()) {
+      const bool is_added = std::any_of(g_slots.begin(), g_slots.end(), [&](const StreamSlot& s) {
+        return s.virt && s.device == d.device_name &&
+               std::any_of(v.begin(), v.end(), [&](const AddedScreen& a) { return a.proc && a.proc == s.proc; });
+      });
+      if (!is_added) phys_before.push_back(d.device_name);
+    }
+  }
   for (auto& a : v) {
     if (a.proc) {
       TerminateProcess(a.proc, 0);
@@ -1027,6 +1064,25 @@ void RemoveAddedScreens() {
     ++g_slots_ver;
   }
   log::Info("控制端断开：这次连接里加的 {} 块虚拟屏已拔掉", v.size());
+  // 等 Windows 重排完，再看原来的实体屏是不是都还在；少了就按「扩展」重新铺开（用系统记住的扩展排布）
+  std::thread([phys_before] {
+    for (int i = 0; i < 2; ++i) {
+      Sleep(1500);
+      const auto now = EnumerateDisplays();
+      std::wstring missing;
+      for (const auto& n : phys_before)
+        if (std::none_of(now.begin(), now.end(), [&](const DisplayInfo& d) { return d.device_name == n; }))
+          missing += (missing.empty() ? L"" : L"、") + n;
+      if (missing.empty()) return;
+      if (i == 1) {
+        log::Warn("拔掉虚拟屏后显示器 {} 还是没回来（已试过重新扩展）", log::Narrow(missing));
+        return;
+      }
+      const LONG r = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+      log::Info("拔掉虚拟屏后显示器 {} 被系统关掉了，重新扩展桌面：{}", log::Narrow(missing),
+                r == ERROR_SUCCESS ? "成功" : std::format("失败 {}", r));
+    }
+  }).detach();
 }
 
 // ---------------- 网络接收线程 ----------------
@@ -1874,6 +1930,7 @@ int wmain(int argc, wchar_t** argv) {
   }
   if (streams.size() <= 1) log::Info("分屏：只有一路（显示器 {}）", opt.display);
   if (!g_is_child && opt.all_displays) std::thread(ScreenWatchLoop).detach();
+  if (!g_is_child) std::thread(NetWatchLoop).detach();
 
   // 帧率默认跟随被采集显示器的刷新率
   if (opt.fps == 0) {

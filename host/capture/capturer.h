@@ -57,7 +57,8 @@ class Capturer {
 };
 
 // 依次尝试 DXGI Desktop Duplication（Output6→5→1），全部失败时用 GDI BitBlt 兜底（FR-201）
-std::unique_ptr<Capturer> CreateCapturer(int display_index, bool force_gdi);
+// name 不空时按显示器名字认屏（例 \\.\DISPLAY2）：找不到就返回空，不拿别的屏顶替
+std::unique_ptr<Capturer> CreateCapturer(int display_index, bool force_gdi, const std::wstring& name = {});
 
 // 第 display_index 块显示器现在还是不是 cap 在采的那块（设备名、位置都一样）。布局变了返回 false
 bool StillCurrent(const Capturer& cap, int display_index);

@@ -93,7 +93,7 @@ Most likely the controlled PC has no NVIDIA GPU and the OpenH264 DLL is missing.
 <details>
 <summary><b>Can the controlled PC be reachable right after boot, before anyone signs in?</b></summary>
 
-Yes. On the controlled PC, turn on **开机自动启动** (Start with Windows). LynxDesk then runs as a Windows service and can be reached at the sign-in screen. Details are in the [user guide](docs/使用说明.md) (Chinese).
+Yes. On the controlled PC, turn on **开机自动启动** (Start with Windows). LynxDesk then runs as a Windows service and can be reached at the sign-in screen. If you connect over **Tailscale**, also turn on **Run unattended** in the Tailscale tray menu on that PC — otherwise Tailscale only comes online after someone signs in. Details are in the [user guide](docs/使用说明.md) (Chinese).
 </details>
 
 <details>
