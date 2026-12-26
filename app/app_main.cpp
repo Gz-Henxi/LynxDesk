@@ -1180,7 +1180,7 @@ void OnResolved(Found* raw) {
   FillHistory(f->entry);
   RefreshHistoryWindow();
   std::wstring args = ip + std::format(L" --port {} --screens {}", f->port, screens) + (f->fullscreen ? L" --fullscreen" : L"") +
-                     (f->clipboard ? L"" : L" --no-clipboard");
+                     (f->clipboard ? L"" : L" --no-clipboard") + std::format(L" --mem-key \"{}\"", f->entry);
   // 密码用环境变量传给 rc-client，不出现在命令行（任务管理器里看得到命令行）
   SetEnvironmentVariableW(L"RC_PASSWORD", f->password.c_str());
   const bool ok = Launch(L"rc-client.exe", args, nullptr);

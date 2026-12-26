@@ -47,10 +47,11 @@ constexpr UINT kMsgCloseScreen = WM_APP + 25;     // 关掉这块屏（点了它
 constexpr UINT kMsgReopen = WM_APP + 26;          // 发给关掉后藏着的第 1 块屏：wParam = 并进哪个窗口组，重新挂上标签
 constexpr UINT kMsgReopenScreen = WM_APP + 27;    // 发给第 1 块屏的窗口：wParam = 窗口组号，lParam = 第几块屏（进程已退出，重新起） // 发给第 1 块屏的窗口：wParam = 窗口组号，lParam = 宽 | 高<<16 | 刷新率<<32
 constexpr UINT kMsgAudioState = WM_APP + 28;      // wParam = 音量，lParam = 静音：声音设置变了，大家一起更新按钮
+constexpr UINT kMsgTabClosed = WM_APP + 33;       // 发给第 1 块屏的窗口：wParam = 第几块屏，lParam = 1 虚拟屏：用户点 × 关掉了它（记下来）
 int g_volume = 100;                               // 声音音量 0～100（只影响本机播放）
 bool g_muted = false;
 bool g_host_mute = false;                         // 对方电脑不出声、我这边照样听（记在 settings.ini）
-bool g_privacy = false;                           // 隐私屏开着（每次连接都从关开始）
+bool g_privacy = false;                           // 隐私屏开着（和第 1 块屏窗口的属性 rc.priv 一致）
 int g_move_kind = 0;                              // 系统拖动 / 缩放窗口中：1 = 拖动，2 = 缩放
 
 // 按住标签：没拖出标签栏就是点击；拖出去就把那块屏变成单独的窗口，跟着鼠标走，松手落在别的窗口标签栏上就并进去
@@ -627,6 +628,7 @@ void ToolbarClick(HWND h, POINT pt) {
         g_flip = !g_flip;
         ApplyMouseMode();
         log::Info("工具条切换鼠标模式 → {}", Relative() ? "游戏模式（相对）" : "桌面模式（绝对）");
+        SaveViewPref(L"game", g_flip);
         if (Relative()) {  // 光标锁进窗口了，工具条收起
           ShowToolbar(h, false);
           return;
@@ -634,10 +636,12 @@ void ToolbarClick(HWND h, POINT pt) {
         break;
       case ToolId::Stats:
         g_overlay_shown = !g_overlay_shown;
+        SaveViewPref(L"stats", g_overlay_shown);
         if (g_cb && g_cb->on_toggle_overlay) g_cb->on_toggle_overlay();
         break;
       case ToolId::Fullscreen:
         ToggleFullscreen(h);
+        SaveViewPref(L"fullscreen", IsFullscreen(h));
         break;
       case ToolId::Disconnect:
         PostMessageW(h, kMsgDisconnectAll, 0, 0);
@@ -988,6 +992,9 @@ void CloseCurrentScreen(HWND h) {
     PostMessageW(h, kMsgDisconnectAll, 0, 0);
     return;
   }
+  if (g_cb && g_cb->screen_index != 0)  // 告诉第 1 块屏的进程：下次连这台电脑时这块不开
+    for (HWND w : GroupWindows(h))
+      if (IdxOf(w) == 0) PostMessageW(w, kMsgTabClosed, g_cb->screen_index, g_cb->virtual_no > 0 ? 1 : 0);
   const auto tabs = DockTabs(h, DockOf(h));
   if (IsWindowVisible(h) && tabs.size() > 1) {  // 正在看的：位置先交给旁边那个标签，它露面后自己再关
     auto it = std::find(tabs.begin(), tabs.end(), h);
@@ -1108,7 +1115,7 @@ LRESULT CALLBACK KeyboardHook(int code, WPARAM wp, LPARAM lp) {
     }
     if (hit(Action::Disconnect)) { PostMessageW(g_hwnd, kMsgDisconnectAll, 0, 0); return 1; }
     if (hit(Action::CloseScreen)) { PostMessageW(g_hwnd, kMsgCloseScreen, 0, 0); return 1; }
-    if (hit(Action::Fullscreen)) { ToggleFullscreen(g_hwnd); ShowToolbar(g_hwnd, g_tb.visible); return 1; }
+    if (hit(Action::Fullscreen)) { ToggleFullscreen(g_hwnd); SaveViewPref(L"fullscreen", IsFullscreen(g_hwnd)); ShowToolbar(g_hwnd, g_tb.visible); return 1; }
     if (mods == (hotkeys::kCtrl | hotkeys::kAlt) && k->vkCode == 'M') {  // 测一次画面延迟（排查用，不在快捷键页）
       if (g_cb && g_cb->on_measure) g_cb->on_measure();
       return 1;
@@ -1122,6 +1129,7 @@ LRESULT CALLBACK KeyboardHook(int code, WPARAM wp, LPARAM lp) {
     if (hit(Action::Stats)) {
       if (g_cb && g_cb->on_toggle_overlay) g_cb->on_toggle_overlay();
       g_overlay_shown = !g_overlay_shown;
+      SaveViewPref(L"stats", g_overlay_shown);
       if (g_tb.visible) ShowToolbar(g_hwnd, true);
       return 1;
     }
@@ -1129,6 +1137,7 @@ LRESULT CALLBACK KeyboardHook(int code, WPARAM wp, LPARAM lp) {
       g_flip = !g_flip;
       ApplyMouseMode();
       log::Info("手动切换鼠标模式 → {}", Relative() ? "游戏模式（相对）" : "桌面模式（绝对）");
+      SaveViewPref(L"game", g_flip);
       if (Relative()) ShowToolbar(g_hwnd, false);
       else ShowToolbar(g_hwnd, g_tb.visible);
       return 1;
@@ -1465,11 +1474,14 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case kMsgPrivacyState:  // 隐私屏开关变了
       g_privacy = wp != 0;
-      if (g_cb && g_cb->on_privacy) g_cb->on_privacy(g_privacy);
+      if (g_cb && g_cb->on_privacy) g_cb->on_privacy(g_privacy, lp == 0);
       if (IsWindowVisible(h)) {
         LayoutToolbar(h);
         PushToolbar();
       }
+      return 0;
+    case kMsgTabClosed:
+      if (g_cb && g_cb->on_tab_closed) g_cb->on_tab_closed(static_cast<int>(wp), lp != 0);
       return 0;
     case kMsgReopenScreen:  // 只有第 1 块屏的窗口收：重新起那块屏的进程
       if (g_cb && g_cb->on_reopen_screen) g_cb->on_reopen_screen(static_cast<DWORD>(wp), static_cast<int>(lp));
@@ -1600,8 +1612,22 @@ void LoadAudioSettings(int* volume, bool* muted, bool* host_mute) {
   if (host_mute) *host_mute = GetPrivateProfileIntW(L"audio", L"host_mute", 0, path.c_str()) != 0;
 }
 
-void SetPrivacy(HWND any, bool on) {
-  for (HWND w : GroupWindows(any)) PostMessageW(w, kMsgPrivacyState, on ? 1 : 0, 0);
+void LoadViewPrefs(bool* game, bool* stats, bool* fullscreen) {
+  const std::wstring path = hotkeys::SettingsPath();
+  if (game) *game = GetPrivateProfileIntW(L"view", L"game", 0, path.c_str()) != 0;
+  if (stats) *stats = GetPrivateProfileIntW(L"view", L"stats", 1, path.c_str()) != 0;
+  if (fullscreen) *fullscreen = GetPrivateProfileIntW(L"view", L"fullscreen", 0, path.c_str()) != 0;
+}
+
+void SaveViewPref(const wchar_t* key, bool on) {
+  WritePrivateProfileStringW(L"view", key, on ? L"1" : L"0", hotkeys::SettingsPath().c_str());
+}
+
+void SetPrivacy(HWND any, bool on, bool by_user) {
+  // 先挂属性再广播：新窗口是先进组再读属性，两边怎么交错都至少有一条路知道
+  for (HWND w : GroupWindows(any))
+    if (IdxOf(w) == 0) SetPropU(w, L"rc.priv", on ? 1 : 0);
+  for (HWND w : GroupWindows(any)) PostMessageW(w, kMsgPrivacyState, on ? 1 : 0, by_user ? 0 : 1);
 }
 
 void SetHostPhysicalScreens(HWND main, uint32_t mask) {
@@ -1613,6 +1639,7 @@ void SetHostPhysicalScreens(HWND main, uint32_t mask) {
 HWND CreateSessionWindow(const std::wstring& title, int w, int h, SessionCallbacks* cb, bool visible) {
   g_cb = cb;
   LoadAudioSettings(&g_volume, &g_muted, &g_host_mute);
+  LoadViewPrefs(&g_flip, &g_overlay_shown, nullptr);  // 上次手动开的游戏模式、关掉的参数面板，这次照样
   g_keys = hotkeys::Load();
   {
     std::string list;
@@ -1646,6 +1673,14 @@ HWND CreateSessionWindow(const std::wstring& title, int w, int h, SessionCallbac
   SetPropU(g_hwnd, L"rc.idx", cb ? cb->screen_index + 1 : 1);
   SetPropU(g_hwnd, L"rc.dock", cb && cb->dock ? cb->dock : cb ? cb->group : 0);
   SetPropU(g_hwnd, L"rc.virt", cb ? cb->virtual_no : 0);
+  // 隐私屏可能在本窗口建好之前就开了（恢复上次的选择、之后才加的屏）：照第 1 块屏的状态显示。
+  // 实机 12-24：第 2 块屏的按钮一直显示「关」
+  if (cb && cb->screen_index != 0)
+    for (HWND gw : GroupWindows(g_hwnd))
+      if (IdxOf(gw) == 0 && PropU(gw, L"rc.priv")) {
+        g_privacy = true;
+        log::Info("隐私屏：窗口建好时已经开着，按钮显示「开」");
+      }
   if (visible) ShowWindow(g_hwnd, SW_SHOW);
   g_kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, wc.hInstance, 0);
   if (!g_kb_hook) log::Warn("键盘钩子安装失败 {}，Win 键等系统组合键将不会转发", GetLastError());

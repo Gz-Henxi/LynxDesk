@@ -46,10 +46,13 @@ struct SessionCallbacks {
   // 只有第 1 块屏的进程设置：别的窗口点了「+」也转到它这里，由它请被控端加屏、再起新的控制端进程
   std::function<void(DWORD dock, int w, int h, int hz)> on_add_screen;
   std::function<void(DWORD dock, int k)> on_reopen_screen;  // 重新起关掉的第 k 块实体屏，并进 dock 窗口组
+  // 用户点 × 关掉了一块屏（不是断开整个连接）。只有第 1 块屏的进程设置：记下来，下次连这台电脑时照样不开
+  std::function<void(int idx, bool virt)> on_tab_closed;
   // 声音音量 / 静音变了（任何一个窗口点的都会广播到这次连接的所有窗口）。只有第 1 块屏的进程放声音
   std::function<void(int volume, bool muted, bool host_mute)> on_audio;  // host_mute = 对方电脑不出声
   // 隐私屏开关变了（任何一个窗口点的都会广播）。只有第 1 块屏的进程设置，由它告诉被控端
-  std::function<void(bool on)> on_privacy;
+  // by_user = 用户点的（要记住）；对方没开成、不支持时程序自己关回去的不算，下次连接照样试
+  std::function<void(bool on, bool by_user)> on_privacy;
   // 画面显示方式：fit = 适应窗口（等比缩放），否则原始大小（1 像素对 1 像素，画面比窗口大时跟着鼠标平移）
   std::function<void(bool fit, float pan_x, float pan_y)> set_view;
   // 把文件 / 文件夹拖进了窗口。nx/ny = 落点在画面里的位置（0..65535）
@@ -63,10 +66,14 @@ struct SessionCallbacks {
 
 // 声音设置，存在 settings.ini [audio]（volume 0～100，muted 0/1），换版本也记得
 void LoadAudioSettings(int* volume, bool* muted, bool* host_mute = nullptr);
+// 看画面的习惯，存在 settings.ini [view]：游戏模式（手动开的）、参数面板、全屏。切一下就记，下次连接照样
+void LoadViewPrefs(bool* game, bool* stats, bool* fullscreen);
+void SaveViewPref(const wchar_t* key, bool on);  // key = game / stats / fullscreen
 // 第 1 块屏的进程收到被控端屏幕表后调用：哪几路是实体屏（位掩码），「+」菜单按它列关掉的屏
 void SetHostPhysicalScreens(HWND main, uint32_t mask);
 // 任意线程：把隐私屏开关设成 on，广播给这次连接的所有窗口（对方不支持 / 失败时网络线程用来关回去）
-void SetPrivacy(HWND any, bool on);
+// 状态挂在第 1 块屏的窗口上（属性 rc.priv），之后才建好的窗口自己去读，不会漏掉
+void SetPrivacy(HWND any, bool on, bool by_user = true);
 
 HWND CreateSessionWindow(const std::wstring& title, int w, int h, SessionCallbacks* cb, bool visible = true);
 // 标签栏常驻时占的高度（像素，窗口模式；全屏时为 0）

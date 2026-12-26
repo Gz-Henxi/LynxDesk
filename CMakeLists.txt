@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(lynxdesk VERSION 1.0.7 LANGUAGES C CXX)
+project(lynxdesk VERSION 1.0.9 LANGUAGES C CXX)
 
 # LynxDesk 构建入口：LynxDesk.exe（界面）、rc-host（被控端）、rc-client（控制端）、rc-tests（单元测试）
 set(CMAKE_CXX_STANDARD 20)
@@ -66,6 +66,7 @@ add_executable(rc-client
   app/lynxdesk.rc
   client/client_main.cpp
   client/session_window.cpp
+  client/session_memory.cpp
   client/transport/video_receiver.cpp
   client/decode/mf_decoder.cpp
   client/decode/openh264_decoder.cpp
@@ -81,7 +82,7 @@ set_target_properties(rc-app PROPERTIES OUTPUT_NAME "LynxDesk")
 target_link_libraries(rc-app PRIVATE rc_common comctl32 iphlpapi shell32 ole32 mpr gdiplus dwmapi uxtheme crypt32 dxgi)
 
 # ---------- 单元测试（无第三方框架） ----------
-add_executable(rc-tests tests/tests_main.cpp client/transport/video_receiver.cpp host/transport/video_sender.cpp)
+add_executable(rc-tests tests/tests_main.cpp client/session_memory.cpp client/transport/video_receiver.cpp host/transport/video_sender.cpp)
 target_link_libraries(rc-tests PRIVATE rc_common)
 
 # OpenH264 的 DLL 不进仓库（Cisco 的专利授权要求从 Cisco 单独下载），没有也能编译；没有 NVIDIA 显卡时编码 / 软解要用它，见 README

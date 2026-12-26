@@ -24,6 +24,7 @@
 #include "common/device_auth.h"
 #include "common/file_clipboard.h"  // 带进 ole2.h：它把 small 定义成 char，下面测试里有叫 small 的变量
 #include "common/net_scope.h"
+#include "client/session_memory.h"
 #undef small
 #include "common/file_transfer.h"
 #include "common/input_seq.h"
@@ -630,6 +631,38 @@ static void TestChunkFetcher() {
 }
 
 // 两个 FileService 在一个进程里对接（中间有丢包），拖放一棵文件夹过去，比对内容；再试源文件被改的情况
+// 记住上次的选择：存进 ini 再读回来一样；不同电脑分开记；坏数据跳过
+static void TestHostMemory() {
+  using rc::client::HostMemory;
+  using rc::client::VirtualScreenSize;
+  const std::vector<VirtualScreenSize> v{{1920, 1080, 60}, {2560, 1440, 144}};
+  CHECK(rc::client::FormatVirtuals(v) == L"1920x1080@60;2560x1440@144");
+  CHECK(rc::client::ParseVirtuals(L"1920x1080@60;2560x1440@144") == v);
+  CHECK(rc::client::ParseVirtuals(L"乱写;1x1@1;;3840x2160@60").size() == 1);
+  CHECK(rc::client::ParseVirtuals(L"").empty());
+  wchar_t tmp[MAX_PATH];
+  GetTempPathW(MAX_PATH, tmp);
+  const std::wstring path = std::wstring(tmp) + L"rc-tests-mem-" + std::to_wstring(GetTickCount()) + L".ini";
+  HostMemory m;
+  m.virtuals = v;
+  m.closed = 0b110 | 1;  // 第 1 块屏不算
+  m.privacy = true;
+  rc::client::SaveHostMemory(path, L"123456789", m);
+  const HostMemory r = rc::client::LoadHostMemory(path, L"123456789");
+  CHECK(r.virtuals == v && r.closed == 0b110 && r.privacy);
+  const HostMemory other = rc::client::LoadHostMemory(path, L"987654321");  // 别的电脑：什么都没记
+  CHECK(other.virtuals.empty() && other.closed == 0 && !other.privacy);
+  CHECK(rc::client::LoadHostMemory(path, L"").virtuals.empty());
+  m.virtuals.clear();
+  m.privacy = false;
+  rc::client::SaveHostMemory(path, L"123456789", m);  // 关掉虚拟屏、关掉隐私屏后再存
+  CHECK(rc::client::PrivacyTooOld(0) && rc::client::PrivacyTooOld(45));
+  CHECK(!rc::client::PrivacyTooOld(46) && !rc::client::PrivacyTooOld(61) && !rc::client::PrivacyTooOld(-1));
+  const HostMemory r2 = rc::client::LoadHostMemory(path, L"123456789");
+  CHECK(r2.virtuals.empty() && !r2.privacy && r2.closed == 0b110);
+  DeleteFileW(path.c_str());
+}
+
 static void TestFileServiceLoopback() {
   wchar_t tmp[MAX_PATH];
   GetTempPathW(MAX_PATH, tmp);
@@ -1091,6 +1124,8 @@ int main() {
   TestInputSeq();
   std::printf("[14] 资源管理器地址栏取路径\n");
   TestAddressText();
+  std::printf("[15] 记住上次的选择（虚拟屏、关掉的屏、隐私屏）\n");
+  TestHostMemory();
   if (g_fail) {
     std::printf("\n共 %d 处失败\n", g_fail);
     return 1;

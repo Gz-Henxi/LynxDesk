@@ -10,6 +10,7 @@
 #include <cstring>
 #include <deque>
 #include <format>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -20,6 +21,7 @@
 #include "client/decode/decoder.h"
 #include "client/latency_probe.h"
 #include "client/render/d3d11_renderer.h"
+#include "client/session_memory.h"
 #include "client/session_window.h"
 #include "client/transport/video_receiver.h"
 #include "common/audio_codec.h"
@@ -28,6 +30,7 @@
 #include "common/device_auth.h"
 #include "common/file_clipboard.h"
 #include "common/file_transfer.h"
+#include "common/hotkeys.h"
 #include "common/input_seq.h"
 #include "common/log.h"
 #include "common/version.h"
@@ -60,6 +63,7 @@ struct Options {
   int virtual_no = 0;    // 内部用：第几块「+」加的虚拟屏
   bool take_over = false;  // 内部用：窗口建好马上切过去（「+」加的新屏）
   bool clipboard = true;  // 剪贴板同步；只有第 1 块屏的窗口负责
+  std::wstring mem_key;   // 记住上次选择用的键（界面传对方的设备码）：虚拟屏、关掉的屏、隐私屏，下次连上照原样
   std::wstring password;  // 连接密码：--password 或环境变量 RC_PASSWORD（界面用环境变量传，不出现在命令行里）
 };
 
@@ -99,6 +103,7 @@ bool ParseArgs(int argc, wchar_t** argv, Options* o) {
     else if (a == L"--group") o->group = static_cast<DWORD>(_wtoi64(next().c_str()));
     else if (a == L"--dock") o->dock = static_cast<DWORD>(_wtoi64(next().c_str()));
     else if (a == L"--virtual-no") o->virtual_no = std::clamp(_wtoi(next().c_str()), 0, 8);
+    else if (a == L"--mem-key") o->mem_key = next();
     else if (a == L"--take-over") o->take_over = true;
     else if (a.size() && a[0] != L'-' && o->host.empty()) o->host = log::Narrow(a);
     else { PrintHelp(); return false; }
@@ -172,10 +177,11 @@ std::unique_ptr<AudioPlayer> g_audio;
 std::atomic<bool> g_audio_on{true};
 std::atomic<bool> g_host_mute{false};  // 要被控电脑自己别出声（我这边照样听）
 std::atomic<bool> g_audio_dirty{true};  // 静音状态变了：马上告诉被控端
-// 隐私屏，也只有第 1 块屏的进程管。每次打开连接都从关开始；断线重连后按开关补发
+// 隐私屏，也只有第 1 块屏的进程管。连上后照上次的选择；断线重连后按开关补发
 std::atomic<bool> g_privacy_want{false};
 std::atomic<bool> g_privacy_dirty{false};
-uint64_t g_privacy_asked = 0;   // 网络线程：刚要求开的时刻（等对方回状态，3 秒没回 = 对方是旧版本）
+uint64_t g_privacy_asked = 0;   // 网络线程：刚要求开的时刻（等对方回状态）
+std::atomic<int> g_host_build{-1};  // 对方的内部版本；-1 = 还不知道，0 = 对方没报（很旧）
 // 被控端屏幕表。g_screens_seen = 这次连接已经开过窗口的第几路（位掩码），新出现的实体屏自动开
 std::atomic<uint32_t> g_screens_seen{0};
 
@@ -184,10 +190,24 @@ std::atomic<uint32_t> g_screens_seen{0};
 struct AddScreenReq {
   DWORD dock = 0;
   int w = 1920, h = 1080, hz = 60;
+  bool restore = false;  // 按上次记住的自动加回来（不切过去）
 };
 std::mutex g_add_mu;
-bool g_add_want = false;
-AddScreenReq g_add_req;
+std::deque<AddScreenReq> g_add_q;  // 排队：恢复上次的几块虚拟屏时一次要加好几块
+// 记住上次的选择（只有第 1 块屏的进程管）。g_open_virt = 这次连接开着的虚拟屏：第几路 → 大小
+std::mutex g_mem_mu;
+HostMemory g_mem;
+std::map<int, VirtualScreenSize> g_open_virt;
+void SaveMemory() {  // 调用时持有 g_mem_mu
+  g_mem.virtuals.clear();
+  for (auto& [i, s] : g_open_virt) g_mem.virtuals.push_back(s);
+  {
+    std::lock_guard lk(g_add_mu);
+    for (auto& r : g_add_q)
+      if (r.restore) g_mem.virtuals.push_back({r.w, r.h, r.hz});
+  }
+  SaveHostMemory(hotkeys::SettingsPath(), opt.mem_key, g_mem);
+}
 int g_virtual_added = 0;  // 这次连接已经加了几块（给新标签起名「虚拟屏 N」）
 void SpawnScreen(int k, DWORD dock, int virtual_no, bool take_over = false);
 
@@ -338,6 +358,18 @@ void NetLoop() {
   uint64_t last_pause_send = 0;
   while (!g_quit) {
     uint64_t now = NowUs();
+    if (connected && !ever_connected && opt.screen_index == 0) {  // 头一次连上：照上次的样子加回虚拟屏、开隐私屏
+      std::lock_guard lk(g_mem_mu);
+      if (!g_mem.virtuals.empty()) {
+        log::Info("记住：把上次的 {} 块虚拟屏加回来", g_mem.virtuals.size());
+        std::lock_guard lk2(g_add_mu);
+        for (const auto& v : g_mem.virtuals) g_add_q.push_back({0, v.w, v.h, v.hz, true});
+      }
+      if (g_mem.privacy) {
+        log::Info("记住：上次开着隐私屏，这次照样开");
+        SetPrivacy(g_hwnd, true, false);
+      }
+    }
     if (connected) ever_connected = true;
     // 一次都没连上、对方 15 秒没有任何回应：多半是对方不在线（没开被控、关机、断网），别让人对着黑屏干等
     if (!ever_connected && last_heard == 0 && now - started_us > 15'000'000) {
@@ -413,6 +445,7 @@ void NetLoop() {
               wire::HelloAckExt ext{};
               const bool has_ext = blen >= sizeof(wire::HelloAckMsg) + sizeof(ext);
               if (has_ext) std::memcpy(&ext, body + sizeof(wire::HelloAckMsg), sizeof(ext));
+              g_host_build = has_ext ? static_cast<int>(ext.host_build) : 0;
               if (has_ext) log::Conn("被控端内部版本 {}{}", ext.host_build, (ext.host_flags & wire::kHostFlagFiles) ? "，会传文件" : "");
               if (g_files) g_files->SetPeer(true, has_ext && (ext.host_flags & wire::kHostFlagFiles));
               g_host_dragout = has_ext && (ext.host_flags & wire::kHostFlagDragOut);
@@ -544,9 +577,16 @@ void NetLoop() {
             add_active = false;
             if (r.status == wire::AddScreenStatus::Ok) {
               log::Info("「+」被控端已加好虚拟屏：第 {} 路", r.index + 1);
-              SpawnScreen(r.index, add_cur.dock, ++g_virtual_added);
+              SpawnScreen(r.index, add_cur.dock, ++g_virtual_added, !add_cur.restore);
+              std::lock_guard lk(g_mem_mu);
+              g_open_virt[r.index] = {add_cur.w, add_cur.h, add_cur.hz};
+              SaveMemory();
             } else {
               log::Warn("「+」被控端加虚拟屏失败，原因码 {}", static_cast<int>(r.status));
+              if (add_cur.restore) {  // 上次记住的这块加不上了：不再记，下次不再试
+                std::lock_guard lk(g_mem_mu);
+                SaveMemory();
+              }
               PostMessageW(g_hwnd, kMsgAddScreenFailed, static_cast<WPARAM>(r.status), 0);
             }
           }
@@ -571,7 +611,7 @@ void NetLoop() {
             g_privacy_asked = 0;
             const bool bad = ps.state == wire::PrivacyStatus::Unsupported || ps.state == wire::PrivacyStatus::Failed;
             if (bad && g_privacy_want.exchange(false)) {
-              SetPrivacy(g_hwnd, false);
+              SetPrivacy(g_hwnd, false, false);
               const bool unsup = ps.state == wire::PrivacyStatus::Unsupported;
               log::Warn("隐私屏：对方{}", unsup ? "系统不支持" : "没开成");
               PostMessageW(g_hwnd, kMsgShowDialog, static_cast<WPARAM>(rc::ui::Tone::Warn),
@@ -622,6 +662,7 @@ void NetLoop() {
               // 默认打开全部屏：连上后才认出来的实体屏（以前漏数的、刚接上的）自动开一个标签
               if (e.alive && !(g_screens_seen & bit)) {
                 g_screens_seen |= bit;
+                if (g_mem.closed & bit) continue;  // 上次关掉的：不开
                 log::Info("被控端有屏幕 {}，这次连接还没开，自动打开", e.index + 1);
                 SpawnScreen(e.index, 0, 0);
               }
@@ -671,9 +712,9 @@ void NetLoop() {
     {  // 「+」加虚拟屏
       {
         std::lock_guard lk(g_add_mu);
-        if (g_add_want && !add_active) {
-          g_add_want = false;
-          add_cur = g_add_req;
+        if (!g_add_q.empty() && !add_active) {
+          add_cur = g_add_q.front();
+          g_add_q.pop_front();
           add_active = true;
           ++add_id;
           add_started = now;
@@ -736,11 +777,16 @@ void NetLoop() {
           g_privacy_asked = want ? now : 0;
         }
       }
-      if (want && g_privacy_asked && now - g_privacy_asked > 3'000'000) {  // 对方没回：旧版本
+      if (want && g_privacy_asked && now - g_privacy_asked > 3'000'000 && !PrivacyTooOld(g_host_build)) {
+        // 对方认得隐私屏，只是刚连上时网络堵着（实机 12-22、12-23 丢包八成）：不关，上面每 2 秒会再要一次
+        g_privacy_asked = 0;
+        log::Warn("隐私屏：对方 3 秒没回状态（网络堵），接着要");
+      }
+      if (want && g_privacy_asked && now - g_privacy_asked > 3'000'000) {  // 对方版本太旧，不认识这个消息
         g_privacy_asked = 0;
         g_privacy_want = false;
-        SetPrivacy(g_hwnd, false);
-        log::Warn("隐私屏：对方 3 秒没回状态，可能是旧版本");
+        SetPrivacy(g_hwnd, false, false);
+        log::Warn("隐私屏：对方版本太旧（内部版本 {}），不支持", g_host_build.load());
         PostMessageW(g_hwnd, kMsgShowDialog, static_cast<WPARAM>(rc::ui::Tone::Warn),
                      reinterpret_cast<LPARAM>(new DialogText{L"对方版本太旧", L"两台电脑都换成最新版本才能用隐私屏。"}));
       }
@@ -902,6 +948,11 @@ void RenderLoop() {
   }
   g_renderer = &renderer;
   {
+    bool stats = true;
+    LoadViewPrefs(nullptr, &stats, nullptr);
+    if (!stats && renderer.overlay_on()) renderer.ToggleOverlay();  // 上次关掉了参数面板
+  }
+  {
     std::lock_guard lk(g_toolbar_mu);
     renderer.SetToolbar(g_toolbar);
   }
@@ -1010,7 +1061,7 @@ void SpawnScreen(int k, DWORD dock, int virtual_no, bool take_over) {
   std::wstring cmd = std::format(L"\"{}\" {} --port {} --screen-index {} --screens {} --group {} --decoder {}", self,
                                  Widen(opt.host), opt.port + k, k, opt.screens, opt.group, Widen(opt.decoder));
   if (!opt.input) cmd += L" --no-input";
-  if (virtual_no > 0) cmd += std::format(L" --dock {} --virtual-no {} --take-over", dock, virtual_no);
+  if (virtual_no > 0) cmd += std::format(L" --dock {} --virtual-no {}{}", dock, virtual_no, take_over ? L" --take-over" : L"");
   else if (take_over) cmd += std::format(L" --dock {} --take-over", dock);  // 关掉的实体屏开回来
   STARTUPINFOW si{sizeof(si)};
   PROCESS_INFORMATION pi{};
@@ -1028,7 +1079,13 @@ void SpawnScreen(int k, DWORD dock, int virtual_no, bool take_over) {
 }
 
 void SpawnOtherScreens() {
-  for (int k = 1; k < opt.screens; ++k) SpawnScreen(k, 0, 0);
+  for (int k = 1; k < opt.screens; ++k) {
+    if (g_mem.closed & (1u << k)) {
+      log::Info("记住：屏幕 {} 上次关掉了，这次不开（「+」里能开回来）", k + 1);
+      continue;
+    }
+    SpawnScreen(k, 0, 0);
+  }
 }
 
 }  // namespace
@@ -1094,18 +1151,35 @@ int wmain(int argc, wchar_t** argv) {
       if (g_audio_on.exchange(!m) != !m) g_audio_dirty = true;
       if (g_host_mute.exchange(hm) != hm) g_audio_dirty = true;
     };
-    cb.on_privacy = [](bool on) {
+    cb.on_privacy = [](bool on, bool by_user) {
       if (g_privacy_want.exchange(on) != on) g_privacy_dirty = true;
+      if (!by_user) return;  // 程序自己开 / 关的不改记忆
+      std::lock_guard lk(g_mem_mu);
+      if (g_mem.privacy != on) {
+        g_mem.privacy = on;
+        SaveMemory();
+      }
     };
   }
   if (opt.screen_index == 0) {
     cb.on_add_screen = [](DWORD dock, int w, int h, int hz) {
       std::lock_guard lk(g_add_mu);
-      g_add_req = {dock, w, h, hz};
-      g_add_want = true;
+      g_add_q.push_back({dock, w, h, hz});
     };
-    cb.on_reopen_screen = [](DWORD dock, int k) { g_screens_seen |= 1u << k;
-      SpawnScreen(k, dock, 0, true); };
+    cb.on_reopen_screen = [](DWORD dock, int k) {
+      g_screens_seen |= 1u << k;
+      SpawnScreen(k, dock, 0, true);
+      std::lock_guard lk(g_mem_mu);
+      g_mem.closed &= ~(1u << k);
+      SaveMemory();
+    };
+    cb.on_tab_closed = [](int idx, bool virt) {
+      std::lock_guard lk(g_mem_mu);
+      if (virt) g_open_virt.erase(idx);
+      else if (idx > 0) g_mem.closed |= 1u << idx;
+      log::Info("记住：{}屏幕 {} 关掉了，下次连这台电脑时不开", virt ? "虚拟" : "", idx + 1);
+      SaveMemory();
+    };
   }
   g_paused = opt.screen_index > 0;  // 第 2 块屏起先藏着，点到它的标签才显示、才传
   cb.on_shown = [](bool shown) {
@@ -1127,6 +1201,15 @@ int wmain(int argc, wchar_t** argv) {
   };
   g_hwnd = CreateSessionWindow(Widen(std::format("LynxDesk - 正在连接 {}…", g_host.ToString())), opt.width,
                                opt.height, &cb, opt.screen_index == 0);
+  if (opt.screen_index == 0) {
+    g_mem = LoadHostMemory(hotkeys::SettingsPath(), opt.mem_key);
+    if (!g_mem.virtuals.empty() || g_mem.closed || g_mem.privacy)
+      log::Info("记住：上次连这台电脑时 虚拟屏 {} 块{}{}", g_mem.virtuals.size(),
+                g_mem.closed ? std::format("，关掉的屏幕 0x{:x}", g_mem.closed) : std::string(), g_mem.privacy ? "，隐私屏开" : "");
+    bool fs = false;
+    LoadViewPrefs(nullptr, nullptr, &fs);
+    if (fs) opt.fullscreen = true;
+  }
   if (opt.fullscreen && opt.screen_index == 0) ToggleFullscreen(g_hwnd);
   if (opt.screens > 1 && opt.screen_index == 0) SpawnOtherScreens();
   if (opt.screen_index == 0) g_screens_seen = (1u << opt.screens) - 1;
